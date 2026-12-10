@@ -1,7 +1,11 @@
 
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 from app.gmail.email_sender import send_email
 
@@ -9,12 +13,47 @@ APPROVED_FILE = "data/approved_outreach.json"
 CONTACT_FILE = "data/recruiter_details_enriched.json"
 EMAIL_CANDIDATES_FILE = "data/email_contact_candidates.json"
 SENT_LOG_FILE = "data/outreach_sent_log.json"
+DELIVERY_UNCERTAINTY_FILE = "data/delivery_uncertainty_log.json"
 LINKEDIN_QUEUE_FILE = "data/linkedin_outreach_queue.json"
 RESUME_FILE = "resume/Akshay_Khaladkar_Resume.pdf"
+
+# Safe by default: only an explicit false value disables dry-run mode.
+OUTREACH_DRY_RUN = os.getenv("OUTREACH_DRY_RUN", "true").strip().lower() != "false"
 
 EMAIL_PATTERN = re.compile(
     r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
 )
+
+
+
+DAYS_LIMIT = 15
+
+
+def is_recent_rss_publication(pub_date, now=None):
+    """Return True only for valid RSS dates within the last 15 days."""
+    if not isinstance(pub_date, str) or not pub_date.strip():
+        return False
+
+    try:
+        published = parsedate_to_datetime(pub_date)
+
+        if published.tzinfo is None:
+            published = published.replace(tzinfo=timezone.utc)
+
+        current_time = now or datetime.now(timezone.utc)
+
+        if current_time.tzinfo is None:
+            current_time = current_time.replace(tzinfo=timezone.utc)
+
+        current_time = current_time.astimezone(timezone.utc)
+        published = published.astimezone(timezone.utc)
+
+        cutoff = current_time - timedelta(days=DAYS_LIMIT)
+
+        return cutoff <= published <= current_time
+
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def load_json(path, default=None):
@@ -23,16 +62,39 @@ def load_json(path, default=None):
     if not path.exists():
         return default if default is not None else []
 
-    with path.open("r", encoding="utf-8") as file:
-        return json.load(file)
+    try:
+        with path.open("r", encoding="utf-8") as file:
+            return json.load(file)
+
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"Invalid JSON in file: {path}"
+        ) from error
 
 
 def save_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(data, file, indent=4, ensure_ascii=False)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        dir=str(path.parent),
+    )
+
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(data, file, indent=4, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+
+        os.replace(temp_name, path)
+
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
 
 
 def parse_email_draft(draft):
@@ -96,14 +158,23 @@ def find_contact_email(contact):
 
 
 def find_job_record(records, job_link, job_title):
-    return next(
-        (
-            item for item in records
-            if item.get("job_link") == job_link
-            or item.get("job_title") == job_title
-        ),
-        None,
-    )
+    # Prefer an exact job URL match.
+    if job_link:
+        for item in records:
+            if item.get("job_link") == job_link:
+                return item
+
+    # Fall back to the title only when it identifies one record.
+    title_matches = [
+        item for item in records
+        if item.get("job_title") == job_title
+    ]
+
+    if len(title_matches) == 1:
+        return title_matches[0]
+
+    # Do not guess when the title is ambiguous or no record matches.
+    return None
 
 
 
@@ -262,6 +333,14 @@ def get_job_sent_record(sent_log, job_link):
     ]
 
 
+def get_job_delivery_unknown_record(uncertainty_log, job_link):
+    return [
+        item for item in uncertainty_log
+        if item.get("job_link") == job_link
+        and item.get("delivery_status") == "unknown"
+    ]
+
+
 def main():
 
     approved_jobs = load_json(APPROVED_FILE)
@@ -278,7 +357,9 @@ def main():
         return
 
     sent_log = load_json(SENT_LOG_FILE, [])
+    uncertainty_log = load_json(DELIVERY_UNCERTAINTY_FILE, [])
     linkedin_queue = load_json(LINKEDIN_QUEUE_FILE, [])
+    sent_log_persistence_failed = False
 
     resume_path = Path(RESUME_FILE)
 
@@ -300,14 +381,27 @@ def main():
             sent_log, job_link
         )
 
-        if previous_sends:
-            print(
-                "Outreach already recorded for this job. "
-                "Skipping to prevent duplicate outreach."
-            )
+        uncertain_deliveries = get_job_delivery_unknown_record(
+            uncertainty_log, job_link
+        )
 
-            for item in previous_sends:
-                print("Previously contacted:", item.get("email"))
+        if previous_sends or uncertain_deliveries:
+            if previous_sends:
+                print(
+                    "Outreach already recorded for this job. "
+                    "Skipping to prevent duplicate outreach."
+                )
+                for item in previous_sends:
+                    print("Previously contacted:", item.get("email"))
+
+            if uncertain_deliveries:
+                print(
+                    "DELIVERY STATUS UNKNOWN for this job. "
+                    "Do not resend until you manually check Gmail "
+                    "and reconcile the delivery record."
+                )
+                for item in uncertain_deliveries:
+                    print("Recipient requiring verification:", item.get("email"))
 
             continue
 
@@ -337,6 +431,31 @@ def main():
                 "Skipping email outreach for this job."
             )
             email_contacts = []
+
+        # Only explicitly verified recruiter emails can be selected.
+        verified_email_contacts = [
+            contact
+            for contact in email_contacts
+            if str(contact.get("verification_status", "")).strip().lower()
+            == "verified"
+        ]
+
+        blocked_email_contacts = [
+            contact
+            for contact in email_contacts
+            if str(contact.get("verification_status", "")).strip().lower()
+            != "verified"
+        ]
+
+        for contact in blocked_email_contacts:
+            print(
+                "EXCLUDED (email not verified):",
+                contact.get("email"),
+                "| Status:",
+                contact.get("verification_status", "missing"),
+            )
+
+        email_contacts = verified_email_contacts
 
         # EMAIL OUTREACH
         if email_contacts:
@@ -396,24 +515,94 @@ def main():
                     ).strip().lower()
 
                     if confirm == "yes":
-                        send_email(
-                            to_email=recruiter_email,
-                            subject=subject,
-                            body=personalized_body,
-                            resume_path=str(resume_path),
-                        )
+                        rss_date = job.get("rss_published_at")
 
-                        sent_log.append({
-                            "job_title": job_title,
-                            "job_link": job_link,
-                            "recruiter_name": recruiter_name,
-                            "email": recruiter_email,
-                            "source": contact.get("source_link"),
-                            "sent": True,
-                        })
+                        if not is_recent_rss_publication(rss_date):
+                            print(
+                                "Email blocked: RSS publication date is "
+                                "missing, invalid, older than 15 days, "
+                                "or in the future."
+                            )
+                        else:
+                            if OUTREACH_DRY_RUN:
+                                print(
+                                    "DRY RUN: Email preview approved. "
+                                    "SMTP was not called; no send was recorded."
+                                )
+                            else:
+                                try:
+                                    send_email(
+                                        to_email=recruiter_email,
+                                        subject=subject,
+                                        body=personalized_body,
+                                        resume_path=str(resume_path),
+                                    )
+                                except Exception as error:
+                                    print("SMTP email submission failed:", error)
+                                else:
+                                    sent_record = {
+                                        "job_title": job_title,
+                                        "job_link": job_link,
+                                        "recruiter_name": recruiter_name,
+                                        "email": recruiter_email,
+                                        "source": contact.get("source_link"),
+                                        "sent": True,
+                                    }
 
-                        save_json(SENT_LOG_FILE, sent_log)
-                        print("Email send operation completed.")
+                                    sent_log.append(sent_record)
+
+                                    try:
+                                        save_json(SENT_LOG_FILE, sent_log)
+                                    except Exception as log_error:
+                                        sent_log_persistence_failed = True
+
+                                        uncertainty_record = {
+                                            **sent_record,
+                                            "sent": False,
+                                            "delivery_status": "unknown",
+                                            "reason": (
+                                                "SMTP submission returned successfully, "
+                                                "but the sent log could not be saved."
+                                            ),
+                                            "recorded_at": datetime.now(
+                                                timezone.utc
+                                            ).isoformat(),
+                                        }
+
+                                        uncertainty_log.append(uncertainty_record)
+
+                                        try:
+                                            save_json(
+                                                DELIVERY_UNCERTAINTY_FILE,
+                                                uncertainty_log,
+                                            )
+                                        except Exception as uncertainty_error:
+                                            print(
+                                                "CRITICAL: DELIVERY STATUS UNKNOWN. "
+                                                "SMTP submission returned successfully, "
+                                                "but both local log writes failed."
+                                            )
+                                            print("Sent-log error:", log_error)
+                                            print(
+                                                "Uncertainty-log error:",
+                                                uncertainty_error,
+                                            )
+                                            print(
+                                                "DO NOT RESEND until Gmail is "
+                                                "manually checked."
+                                            )
+                                        else:
+                                            print(
+                                                "DELIVERY STATUS UNKNOWN. "
+                                                "The uncertainty record was saved."
+                                            )
+                                            print(
+                                                "DO NOT RESEND until Gmail is "
+                                                "manually checked and the record "
+                                                "is reconciled."
+                                            )
+                                    else:
+                                        print("Email submitted and sent log saved.")
                     else:
                         print("Email not sent.")
                 else:
@@ -496,10 +685,13 @@ def main():
                 print("Status: Pending manual review")
                 print("-" * 50)
 
-                print(
-                    "Message queued for manual sending. "
-                    "Attach the resume manually."
-                )
+                if OUTREACH_DRY_RUN:
+                    print("DRY RUN: LinkedIn message prepared but not queued.")
+                else:
+                    print(
+                        "Message queued for manual sending. "
+                        "Attach the resume manually."
+                    )
 
         else:
             print(
@@ -507,8 +699,15 @@ def main():
                 "Skipping LinkedIn outreach."
             )
 
-    save_json(LINKEDIN_QUEUE_FILE, linkedin_queue)
-    save_json(SENT_LOG_FILE, sent_log)
+    if not OUTREACH_DRY_RUN:
+        save_json(LINKEDIN_QUEUE_FILE, linkedin_queue)
+    else:
+        print("DRY RUN: LinkedIn queue changes were not saved.")
+
+    if not OUTREACH_DRY_RUN and not sent_log_persistence_failed:
+        save_json(SENT_LOG_FILE, sent_log)
+    elif OUTREACH_DRY_RUN:
+        print("DRY RUN: Sent log was not modified.")
 
     print("\nOutreach controller completed.")
 

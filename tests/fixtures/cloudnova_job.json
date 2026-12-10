@@ -1,0 +1,51 @@
+{
+    "approved_jobs": [
+        {
+            "job_title": "Senior DevOps Engineer at CloudNova",
+            "job_link": "https://example.com/cloudnova-devops-job",
+            "email_draft": "Subject: Senior DevOps Engineer opportunity\n\nHello,\n\nI am interested in discussing this opportunity. My experience includes AWS, Terraform, Kubernetes and CI/CD.\n\nRegards"
+        }
+    ],
+    "enriched_jobs": [
+        {
+            "job_title": "Senior DevOps Engineer at CloudNova",
+            "job_link": "https://example.com/cloudnova-devops-job",
+            "potential_contacts": [
+                {
+                    "name": "Alex Morgan",
+                    "profile_url": "https://linkedin.com/in/alex-morgan-test"
+                }
+            ]
+        }
+    ],
+    "email_jobs": [
+        {
+            "job_title": "Senior DevOps Engineer at CloudNova",
+            "job_link": "https://example.com/cloudnova-devops-job",
+            "email_candidates": [
+                {
+                    "email": "alex.morgan@example.com",
+                    "source_title": "Alex Morgan - CloudNova Recruiter",
+                    "contact_type": "recruiter",
+                    "verification_status": "verified"
+                }
+            ]
+        }
+    ],
+    "public_search_jobs": [
+        {
+            "job_title": "Senior DevOps Engineer at CloudNova",
+            "job_link": "https://example.com/cloudnova-devops-job",
+            "recruiter_search_results": [
+                {
+                    "search_results": [
+                        {
+                            "title": "Hiring Senior DevOps Engineer - DM me on LinkedIn",
+                            "snippet": "Interested candidates can send me a DM."
+                        }
+                    ]
+                }
+            ]
+        }
+    ]
+}

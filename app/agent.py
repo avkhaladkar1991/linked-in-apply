@@ -1,7 +1,8 @@
 
 import json
+import re
 from pathlib import Path
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -30,16 +31,6 @@ def load_json(path):
 
     with path.open("r", encoding="utf-8") as file:
         return json.load(file)
-
-
-def _canonical_url(url):
-    """Normalize harmless tracking differences before matching URLs."""
-    parsed = urlparse(url if isinstance(url, str) else "")
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return ""
-    host = parsed.hostname.lower().removeprefix("www.")
-    path = parsed.path.rstrip("/") or "/"
-    return urlunparse((parsed.scheme.lower(), host, path, "", "", ""))
 
 
 def _candidate_is_auto_approvable(candidate, details):
@@ -93,11 +84,13 @@ def _candidate_is_auto_approvable(candidate, details):
     if not is_relevant_job_title(candidate.get("title", ""), role):
         return False, "job_title_mismatch"
 
-    # A possible employer-owned host is a heuristic only. Require multiple
-    # distinctive employer tokens to occur in the hostname before auto-pass.
+    # Require distinctive employer-name tokens in the hostname itself.
+    # A one-token employer (for example, UST) needs one match; longer names
+    # need at least two. Third-party job boards therefore stay in review.
     tokens = company_match_tokens(company)
     host_tokens = set(re.findall(r"[a-z0-9]+", host))
-    if len(tokens) < 2 or len(tokens.intersection(host_tokens)) < 2:
+    required_host_matches = min(2, len(tokens))
+    if not tokens or len(tokens.intersection(host_tokens)) < required_host_matches:
         return False, "not_confident_company_owned_domain"
 
     return True, "strict_company_domain_role_match"

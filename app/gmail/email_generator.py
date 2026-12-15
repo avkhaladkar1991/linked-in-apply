@@ -1,3 +1,4 @@
+
 import ollama
 
 MODEL = "qwen2.5:3b"
@@ -23,11 +24,11 @@ Requirements:
 - Write a professional subject.
 - Write a concise email body.
 - Mention relevant skills matching the job.
-- Do not invent experience.
-- Do not invent achievements.
+- Do not invent experience or achievements.
 - Express interest in the opportunity.
 - Mention that the resume is attached.
-- Return the email in this format:
+
+Return exactly this format:
 
 SUBJECT: ...
 
@@ -37,39 +38,41 @@ BODY:
 
     response = ollama.chat(
         model=MODEL,
-        messages=[
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ]
+        messages=[{"role": "user", "content": prompt}]
     )
 
     return response["message"]["content"]
 
 
-if __name__ == "__main__":
+def generate_linkedin_dm(job_description, candidate_profile):
 
-    job_description = """
-    We are hiring a Senior DevOps Engineer.
+    prompt = f"""
+You are a professional LinkedIn job outreach assistant.
 
-    Required skills:
-    GCP, Kubernetes, Terraform, Jenkins and Ansible.
-    """
+Write a concise LinkedIn direct message in response
+to a recruiter who explicitly invited candidates to DM them.
 
-    recruiter_email = "hr@example.com"
+Candidate profile:
+{candidate_profile}
 
-    candidate_profile = """
-    DevOps Engineer with 8+ years of experience.
-    Experienced in GCP, Terraform, Kubernetes,
-    Jenkins, Ansible and infrastructure automation.
-    """
+Job description:
+{job_description}
 
-    result = generate_job_email(
-        job_description,
-        recruiter_email,
-        candidate_profile
+Requirements:
+- Keep the message under 100 words.
+- Start with a professional greeting.
+- Express interest in the specific opportunity.
+- Mention relevant matching skills.
+- Briefly introduce the candidate.
+- Mention that the resume is attached.
+- Do not invent experience or achievements.
+- Do not include an email subject.
+- Return only the message body.
+"""
+
+    response = ollama.chat(
+        model=MODEL,
+        messages=[{"role": "user", "content": prompt}]
     )
 
-
-    print(result)
+    return response["message"]["content"].strip()

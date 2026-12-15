@@ -1,151 +1,246 @@
+
+import json
+import re
+import html
+import os
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 from app.gmail.email_generator import generate_job_email
 from app.gmail.email_sender import send_email
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_DIR / "data"
 RESUME_DIR = PROJECT_DIR / "resume"
+
+INPUT_FILE = DATA_DIR / "shortlisted_jobs.json"
+SENT_FILE = DATA_DIR / "sent_emails.json"
+
+MAX_EMAILS_PER_RUN = 5
+MIN_MATCH_PERCENTAGE = 30
+
+EMAIL_PATTERN = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
+
+
+def load_json(path, default):
+    if not path.exists():
+        return default
+
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
 
 
 def get_resume():
-    resumes = list(RESUME_DIR.glob("*.pdf"))
+    resumes = sorted(RESUME_DIR.glob("*.pdf"))
 
     if not resumes:
-        print("No resume PDF found in resume folder.")
+        print("No PDF resume found in resume folder.")
         return None
 
-    if len(resumes) == 1:
-        return resumes[0]
+    if len(resumes) > 1:
+        print("Multiple resumes found. Using:", resumes[0].name)
 
-    print("\nAvailable resumes:")
-    for i, resume in enumerate(resumes, start=1):
-        print(f"{i}. {resume.name}")
+    return resumes[0]
 
-    choice = input("Select resume number: ").strip()
 
-    try:
-        return resumes[int(choice) - 1]
-    except (ValueError, IndexError):
-        print("Invalid selection.")
-        return None
+def extract_emails(job):
+    # Search only actual post content, not URLs or search metadata.
+    content = " ".join([
+        str(job.get("title", "")),
+        str(job.get("description", ""))
+    ])
+
+    content = html.unescape(
+        re.sub(r"<[^>]+>", " ", content)
+    )
+
+    return sorted(set(EMAIL_PATTERN.findall(content)))
 
 
 def parse_email(generated_text):
     subject = ""
-    body = ""
-
-    lines = generated_text.splitlines()
-
+    body_lines = []
     body_started = False
 
-    for line in lines:
+    for line in generated_text.splitlines():
         stripped = line.strip()
 
         if stripped.upper().startswith("SUBJECT:"):
             subject = stripped.split(":", 1)[1].strip()
 
-        elif stripped.upper() == "BODY:" or stripped.lower() == "body:":
+        elif stripped.upper() == "BODY:":
             body_started = True
 
         elif body_started:
-            body += line + "\n"
+            body_lines.append(line)
 
-    # Fallback in case the model uses a different format
-    if not subject or not body.strip():
+    body = "\n".join(body_lines).strip()
+
+    if not subject or not body:
         return None, None
 
-    return subject, body.strip()
+    return subject, body
 
 
 def main():
+    load_dotenv(PROJECT_DIR / ".env")
 
     print("\nAI JOB OUTREACH AGENT")
-    print("-" * 30)
+    print("=" * 45)
 
-    recruiter_email = input("Recruiter email: ").strip()
-    company_name = input("Company name: ").strip()
+    if os.getenv("EMAIL_SEND_ENABLED", "").lower() != "true":
+        print("Automatic email sending is disabled.")
+        print("Set EMAIL_SEND_ENABLED=true in your .env file.")
+        return
 
-    print("\nPaste the job description.")
-    print("Type END on a separate line when finished.\n")
+    jobs = load_json(INPUT_FILE, [])
+    sent_records = load_json(SENT_FILE, [])
 
-    job_description_lines = []
+    if not jobs:
+        print("No shortlisted jobs found.")
+        return
 
-    while True:
-        line = input()
+    resume_path = get_resume()
 
-        if line.strip().upper() == "END":
-            break
-
-        job_description_lines.append(line)
-
-    job_description = "\n".join(job_description_lines)
+    if not resume_path:
+        return
 
     candidate_profile = """
     DevOps Engineer with 8+ years of experience.
 
     Skills:
-    GCP, Kubernetes, Terraform, Jenkins, Ansible,
-    Linux, Docker, CI/CD and infrastructure automation.
+    GCP, AWS, Kubernetes, Terraform, Jenkins, Ansible,
+    Linux, Docker, Helm, CI/CD and infrastructure automation.
 
-    Experience with AI-assisted incident troubleshooting
-    and local LLM-based proof of concepts.
+    Experience with AI-assisted incident troubleshooting,
+    Python, LLMs and RAG-based projects.
     """
 
-    print("\nGenerating personalized email using Ollama...\n")
+    sent_keys = {
+        (record.get("email", "").lower(), record.get("job_link", ""))
+        for record in sent_records
+    }
 
-    generated_email = generate_job_email(
-        job_description=job_description,
-        recruiter_email=recruiter_email,
-        candidate_profile=candidate_profile
-    )
+    sent_this_run = 0
 
-    subject, body = parse_email(generated_email)
+    print(f"\nJobs discovered: {len(jobs)}")
+    print(f"Sending limit: {MAX_EMAILS_PER_RUN}")
+    print("\nStarting automated outreach...\n")
 
-    if not subject or not body:
-        print("Could not parse the generated email.")
-        print("\nRaw AI response:\n")
-        print(generated_email)
-        return
+    for job in jobs:
 
-    # Replace basic placeholders
-    body = body.replace("[Recruiter's Name]", "Hiring Team")
-    body = body.replace("[Company Name]", company_name)
-    body = body.replace("[Your Name]", "Akshay")
-    body = body.replace("[Your Contact Information]", "")
+        if sent_this_run >= MAX_EMAILS_PER_RUN:
+            print("Per-run sending limit reached.")
+            break
 
-    resume_path = get_resume()
+        title = job.get("title", "Unknown job")
+        description = job.get("description", "")
+        job_link = job.get("link", "")
+        match_percentage = job.get("match_percentage", 0)
 
-    if not resume_path:
-        print("Resume selection failed. Email cancelled.")
-        return
+        if match_percentage < MIN_MATCH_PERCENTAGE:
+            print(f"Skipping low-match job: {title[:80]}")
+            continue
 
-    print("\n" + "=" * 50)
-    print("EMAIL PREVIEW")
-    print("=" * 50)
+        emails = extract_emails(job)
 
-    print(f"\nTo: {recruiter_email}")
-    print(f"Company: {company_name}")
-    print(f"Subject: {subject}")
-    print(f"Resume: {resume_path.name}")
+        if not emails:
+            print(f"No recruiter email found: {title[:80]}")
+            continue
 
-    print("\nBody:\n")
-    print(body)
+        job_description = f"""
+        Job Title:
+        {title}
 
-    print("\n" + "=" * 50)
+        Job Description:
+        {description}
 
-    approval = input("\nSend this email? (yes/no): ").strip().lower()
+        Original Job Link:
+        {job_link}
+        """
 
-    if approval != "yes":
-        print("Email cancelled.")
-        return
+        for recruiter_email in emails:
 
-    send_email(
-        to_email=recruiter_email,
-        subject=subject,
-        body=body,
-        resume_path=str(resume_path)
-    )
+            if sent_this_run >= MAX_EMAILS_PER_RUN:
+                break
+
+            key = (recruiter_email.lower(), job_link)
+
+            if key in sent_keys:
+                print(f"Already contacted: {recruiter_email}")
+                continue
+
+            print(f"\nGenerating email for: {recruiter_email}")
+            print(f"Job: {title[:100]}")
+
+            try:
+                generated_email = generate_job_email(
+                    job_description=job_description,
+                    recruiter_email=recruiter_email,
+                    candidate_profile=candidate_profile
+                )
+
+                subject, body = parse_email(generated_email)
+
+                if not subject or not body:
+                    print("Email generation failed. Skipping.")
+                    continue
+
+                body = body.replace(
+                    "[Recruiter's Name]", "Hiring Team"
+                )
+                body = body.replace("[Company Name]", "your company")
+                body = body.replace("[Your Name]", "Akshay")
+                body = body.replace(
+                    "[Your Contact Information]", ""
+                )
+
+                print(f"Sending email to {recruiter_email}...")
+
+                send_email(
+                    to_email=recruiter_email,
+                    subject=subject,
+                    body=body,
+                    resume_path=str(resume_path)
+                )
+
+                # Record only after the sender returns successfully.
+                record = {
+                    "email": recruiter_email,
+                    "job_title": title,
+                    "job_link": job_link,
+                    "subject": subject,
+                    "status": "sent"
+                }
+
+                sent_records.append(record)
+                save_json(SENT_FILE, sent_records)
+
+                sent_keys.add(key)
+                sent_this_run += 1
+
+                print("Email sent successfully.")
+
+            except Exception as error:
+                print(f"Failed to send to {recruiter_email}: {error}")
+
+    print("\n" + "=" * 45)
+    print("OUTREACH SUMMARY")
+    print("=" * 45)
+    print(f"Emails sent this run: {sent_this_run}")
+    print(f"Total recorded sends: {len(sent_records)}")
+    print(f"History: {SENT_FILE}")
 
 
 if __name__ == "__main__":

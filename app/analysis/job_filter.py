@@ -1,112 +1,67 @@
-from pathlib import Path
 import json
-
-from app.analysis.skill_matcher import (
-    extract_resume_text,
-    detect_skills,
-    calculate_match,
-    MATCH_THRESHOLD,
-)
-from app.discovery.job_search import discover_jobs
+from pathlib import Path
+from app.analysis.skill_matcher import extract_resume_text, detect_skills, calculate_skill_match, MATCH_THRESHOLD
 from app.analysis.job_validator import validate_job
 
-OUTPUT_FILE = Path("data/shortlisted_jobs.json")
-REVIEW_FILE = Path("data/jobs_for_review.json")
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+DATA_DIR = PROJECT_DIR / "data"
+INPUT_FILE = DATA_DIR / "linkedin_enriched_jobs.json"
+OUTPUT_FILE = DATA_DIR / "shortlisted_jobs.json"
+REVIEW_FILE = DATA_DIR / "jobs_for_review.json"
 
 
 def filter_jobs():
     print("Loading resume and extracting skills...")
-    resume_text = extract_resume_text()
-    resume_skills = detect_skills(resume_text)
+    resume_skills = detect_skills(extract_resume_text())
     print(f"Detected {len(resume_skills)} resume skills.")
-
-    print("\nDiscovering jobs...")
-    jobs = discover_jobs()
-    print(f"Discovered {len(jobs)} jobs.")
-
-    shortlisted = []
-    review_jobs = []
+    if not INPUT_FILE.exists():
+        print(f"Enriched jobs file not found: {INPUT_FILE}. Run discovery and LinkedIn extraction first.")
+        return []
+    with INPUT_FILE.open(encoding="utf-8") as f:
+        jobs = json.load(f)
+    if not isinstance(jobs, list):
+        print("Invalid enriched jobs file: expected a JSON list.")
+        return []
+    shortlisted, review_jobs = [], []
     rejected_count = 0
-
+    print(f"Loaded {len(jobs)} LinkedIn-enriched jobs.")
     for job in jobs:
         validation = validate_job(job)
         status = validation.get("status")
-
         if status == "rejected":
             rejected_count += 1
-            print(
-                f"Rejected: {job.get('title', 'Unknown')} | "
-                f"{validation.get('reason', 'Rejected')}"
-            )
+            print(f"Rejected: {job.get('title', 'Unknown')} | {validation.get('reason', 'Rejected')}")
             continue
-
-        if status == "review":
-            review_entry = {
-                **job,
-                "validation_status": "review",
-                "validation_reason": validation.get(
-                    "reason", "Requires manual review"
-                ),
-            }
-            review_jobs.append(review_entry)
-            print(
-                f"Manual review: {job.get('title', 'Unknown')} | "
-                f"{validation.get('reason', 'Requires manual review')}"
-            )
-            continue
-
         if status != "accepted":
-            review_entry = {
-                **job,
-                "validation_status": "review",
-                "validation_reason": f"Unknown validation status: {status}",
-            }
-            review_jobs.append(review_entry)
+            review_jobs.append({**job, "validation_status": "review", "validation_reason": validation.get("reason", f"Unknown validation status: {status}")})
             continue
-
-        job_text = (
-            job.get("title", "") + "\n" + job.get("description", "")
-        )
-        result = calculate_match(job_text, resume_skills)
-
-        job["match_percentage"] = result["match_percentage"]
-        job["matched_skills"] = result["matched_skills"]
-        job["missing_skills"] = result["missing_skills"]
-        job["job_skills"] = result["job_skills"]
-
-        if result["match_percentage"] >= MATCH_THRESHOLD:
+        description = job.get("page_description") or job.get("description") or ""
+        result = calculate_skill_match(f"{job.get('title', '')}\n{description}", resume_skills)
+        job.update({
+            "match_percentage": result["match_percentage"],
+            "matched_skills": result["matched_skills"],
+            "missing_skills": result["missing_skills"],
+            "job_skills": result["job_skills"],
+            "optional_skills": result["optional_skills"],
+        })
+        if not result["evidence_sufficient"]:
+            review_jobs.append({**job, "validation_status": "review", "validation_reason": result["reason"]})
+        elif result["match_percentage"] >= MATCH_THRESHOLD:
             shortlisted.append(job)
-
-    OUTPUT_FILE.parent.mkdir(exist_ok=True, parents=True)
-    with OUTPUT_FILE.open("w", encoding="utf-8") as file:
-        json.dump(shortlisted, file, indent=4, ensure_ascii=False)
-
-    REVIEW_FILE.parent.mkdir(exist_ok=True, parents=True)
-    with REVIEW_FILE.open("w", encoding="utf-8") as file:
-        json.dump(review_jobs, file, indent=4, ensure_ascii=False)
-
-    print("\n" + "=" * 60)
-    print("JOB FILTERING SUMMARY")
-    print("=" * 60)
-    print(f"Total discovered jobs : {len(jobs)}")
+    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    REVIEW_FILE.parent.mkdir(parents=True, exist_ok=True)
+    OUTPUT_FILE.write_text(json.dumps(shortlisted, indent=4, ensure_ascii=False), encoding="utf-8")
+    REVIEW_FILE.write_text(json.dumps(review_jobs, indent=4, ensure_ascii=False), encoding="utf-8")
+    print("\n" + "=" * 60 + "\nJOB FILTERING SUMMARY\n" + "=" * 60)
+    print(f"Total enriched jobs   : {len(jobs)}")
     print(f"Rejected posts        : {rejected_count}")
     print(f"Manual review posts   : {len(review_jobs)}")
     print(f"Shortlisted jobs      : {len(shortlisted)}")
     print(f"Match threshold       : {MATCH_THRESHOLD}%")
-    print(f"\nShortlist saved to: {OUTPUT_FILE}")
-    print(f"Review jobs saved to: {REVIEW_FILE}")
-
-    if shortlisted:
-        print("\nSHORTLISTED JOBS")
-        print("-" * 60)
-
-        for index, job in enumerate(shortlisted, start=1):
-            print(f"\n{index}. {job.get('title', 'Unknown')}")
-            print(f"Match: {job['match_percentage']}%")
-            print(f"Matched skills: {job['matched_skills']}")
-            print(f"Missing skills: {job['missing_skills']}")
-            print(f"Source: {job.get('source', 'N/A')}")
-
+    print(f"Shortlist saved to: {OUTPUT_FILE}\nReview jobs saved to: {REVIEW_FILE}")
+    for i, job in enumerate(shortlisted, 1):
+        print(f"\n{i}. {job.get('title', 'Unknown')} | Match: {job['match_percentage']}%")
+        print(f"Matched: {job['matched_skills']} | Missing: {job['missing_skills']}")
     return shortlisted
 
 

@@ -1,74 +1,102 @@
 import json
-import re
 from pathlib import Path
 
-INPUT_FILE = "data/approved_outreach.json"
-OUTPUT_FILE = "data/contact_search_queries.json"
+SHORTLIST_FILE = Path("data/shortlisted_jobs.json")
+DETAILS_FILE = Path("data/extracted_job_details.json")
+OUTPUT_FILE = Path("data/contact_search_queries.json")
 
 
-def clean_job_title(raw_title):
-    title = raw_title.split(" - LinkedIn")[0].strip()
+def load_json(path):
+    if not path.exists():
+        raise FileNotFoundError(f"Missing file: {path}")
 
-    # Remove emojis and common hiring prefixes
-    title = re.sub(r"^[^\w]*", "", title)
-    title = re.sub(r"(?i)^we['’]?re hiring\s*[|:!-]*\s*", "", title)
-    title = re.sub(r"(?i)^we are hiring\s*[|:!-]*\s*", "", title)
-
-    # Extract the section after a separator
-    if "|" in title:
-        title = title.split("|", 1)[-1].strip()
-
-    # Remove description text after the role
-    title = re.split(
-        r"(?i)\s+(?:we are looking|we're looking|you'll join|what we're looking|what we are looking)",
-        title
-    )[0]
-
-    # Remove trailing punctuation
-    title = title.strip(" .!:-")
-
-    return title.strip()
-
-
-def generate_contact_queries(job):
-    raw_title = job.get("job_title", job.get("title", "DevOps Engineer"))
-    title_clean = clean_job_title(raw_title)
-    skills = job.get("matched_skills", [])
-
-    queries = [
-        f'"{title_clean}" recruiter LinkedIn',
-        f'"{title_clean}" hiring manager LinkedIn',
-        f'"{title_clean}" talent acquisition',
-    ]
-
-    if skills:
-        top_skills = " ".join(skills[:4])
-        queries.append(f'"{title_clean}" {top_skills} recruiter')
-
-    return queries
+    with path.open(encoding="utf-8") as f:
+        return json.load(f)
 
 
 def main():
-    with open(INPUT_FILE, "r", encoding="utf-8") as file:
-        approved = json.load(file)
+    shortlisted = load_json(SHORTLIST_FILE)
+    extracted = load_json(DETAILS_FILE)
+
+    if len(shortlisted) != len(extracted):
+        print(
+            "WARNING: Different record counts:",
+            len(shortlisted), len(extracted)
+        )
 
     results = []
 
-    for job in approved:
+    for index, job in enumerate(shortlisted):
+        details = (
+            extracted[index].get("extracted_details", {})
+            if index < len(extracted) else {}
+        )
+
+        company = details.get("company")
+        title = details.get("job_title") or job.get("job_title")
+        recruiter_name = details.get("recruiter_name")
+        recruiter_email = details.get("recruiter_email")
+        recruiter_linkedin = details.get("recruiter_linkedin")
+        original_url = (
+            details.get("original_job_url")
+            or job.get("link")
+            or job.get("job_link")
+        )
+
+        skills = (
+            job.get("matched_skills")
+            or details.get("required_skills", [])
+        )
+
+        queries = []
+
+        if company:
+            queries.extend([
+                f'"{company}" "{title}" recruiter',
+                f'"{company}" talent acquisition',
+                f'"{company}" hiring manager',
+            ])
+
+        if recruiter_name and company:
+            queries.append(
+                f'"{recruiter_name}" "{company}" email'
+            )
+
         results.append({
-            "job_title": clean_job_title(job.get("job_title", job.get("title", "DevOps Engineer"))),
-            "job_link": job.get("job_link", job.get("link")),
+            "job_title": title,
+            "company": company,
+            "job_link": original_url,
             "match_percentage": job.get("match_percentage"),
-            "contact_search_queries": generate_contact_queries(job),
+            "matched_skills": skills,
+            "recruiter_name": recruiter_name,
+            "recruiter_email": recruiter_email,
+            "recruiter_linkedin": recruiter_linkedin,
+            "contact_search_queries": list(dict.fromkeys(queries)),
+            "contact_status": (
+                "email_candidate_available"
+                if recruiter_email else
+                "recruiter_search_required"
+            ),
+            "verification_status": "unverified"
         })
 
-    Path("data").mkdir(exist_ok=True)
+    OUTPUT_FILE.parent.mkdir(exist_ok=True)
 
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as file:
-        json.dump(results, file, indent=2, ensure_ascii=False)
+    with OUTPUT_FILE.open("w", encoding="utf-8") as f:
+        json.dump(results, f, indent=2, ensure_ascii=False)
 
-    print(f"Processed {len(results)} approved jobs.")
-    print(f"Contact search queries saved to: {OUTPUT_FILE}")
+    print("\nContact discovery completed.")
+    print("Shortlisted jobs:", len(shortlisted))
+    print("Jobs processed:", len(results))
+    print(
+        "Jobs with recruiter email candidates:",
+        sum(bool(j["recruiter_email"]) for j in results)
+    )
+    print(
+        "Jobs requiring recruiter search:",
+        sum(not j["recruiter_email"] for j in results)
+    )
+    print("Saved:", OUTPUT_FILE)
 
 
 if __name__ == "__main__":
